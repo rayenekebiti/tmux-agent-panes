@@ -1,7 +1,8 @@
 # tmux-agent-panes
 
-When a Claude Code session running inside tmux delegates to a subagent, a view-only pane opens beside
-it and shows the agent's text and tool calls. The pane closes 10 seconds after the agent finishes.
+When a Claude Code or Antigravity (`agy`) session running inside tmux delegates to a subagent, a
+view-only pane opens beside it and shows the agent's text and tool calls. The pane closes 10 seconds
+after the agent finishes.
 
 Needs Linux, tmux 3.x and Python 3.9+. No other dependencies.
 
@@ -9,15 +10,24 @@ Needs Linux, tmux 3.x and Python 3.9+. No other dependencies.
 
     python3 install.py
 
-This copies `agent_panes.py` to `~/.claude/hooks/team/`, backs up `~/.claude/settings.json` (timestamped,
-beside it) and adds `SubagentStart` and `SubagentStop` hooks. Existing hooks are kept. Running it again is
-safe, and also updates the script.
+By default (`--target all`) this installs or updates hooks for both Claude Code and Antigravity:
 
-**Hooks load when a Claude session starts**, so restart running sessions to get panes.
+- **Claude Code** (`--target claude`): copies `agent_panes.py` to `~/.claude/hooks/team/`, backs up
+  `~/.claude/settings.json` (timestamped, beside it) and adds `SubagentStart` and `SubagentStop` hooks.
+  Existing hooks are kept.
+- **Antigravity** (`--target agy`): installs the `tmux-subagent-panes` plugin (`plugin.json`,
+  `hooks.json` and `hooks/agent_panes.py`) into `~/.gemini/config/plugins/tmux-subagent-panes/`.
+
+Use `--target claude` or `--target agy` to install only one target. Running it again is safe, and also
+updates the script.
+
+**Hooks load when a session starts**, so restart running Claude Code or Antigravity sessions to get panes.
 
 ## Uninstall
 
     python3 install.py --uninstall
+
+Add `--target claude` or `--target agy` to remove only one target.
 
 ## Behaviour
 
@@ -30,7 +40,7 @@ safe, and also updates the script.
 - Pane titles need `pane-border-status`, which is turned on for the window and left on. Undo with
   `tmux set-option -w -u pane-border-status`.
 - `AGENT_PANES_DELAY` (default 10) and `AGENT_PANES_IDLE` (default 1800), in seconds, can be set in the
-  environment `claude` starts from.
+  environment `claude` or `agy` starts from.
 
 ## Test
 
