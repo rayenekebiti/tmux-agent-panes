@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -186,6 +187,36 @@ def lock_path():
     return os.path.join(folder, "agent-panes.lock")
 
 
+def detect_clipboard_command():
+    """Return the system clipboard copy command for the active display, or None."""
+    if sys.platform == "darwin" and shutil.which("pbcopy"):
+        return "pbcopy"
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        return "wl-copy"
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            return "xclip -in -selection clipboard"
+        if shutil.which("xsel"):
+            return "xsel --clipboard --input"
+    return None
+
+
+def configure_clipboard():
+    """Auto-detect and set tmux copy-command if unset; best-effort."""
+    try:
+        current = tmux("show-options", "-s", "-v", "copy-command")
+    except subprocess.CalledProcessError:
+        return
+    if current.strip():
+        return
+    cmd = detect_clipboard_command()
+    if cmd:
+        try:
+            tmux("set-option", "-s", "copy-command", cmd)
+        except subprocess.CalledProcessError:
+            pass
+
+
 def open_pane(path, agent_id, lead, title):
     """Open the agent's pane, or cancel its pending close if it is still there."""
     with os.fdopen(os.open(lock_path(), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as handle:
@@ -219,6 +250,7 @@ def open_pane(path, agent_id, lead, title):
         column = [row for row in panes("-t", lead) if row[1]]
         for row in column[:-1]:
             tmux("resize-pane", "-t", row[0], "-y", str(sum(int(r[2]) for r in column) // len(column)))
+        configure_clipboard()
 
 
 def safe_title(raw):
