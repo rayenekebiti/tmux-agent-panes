@@ -214,6 +214,7 @@ def open_pane(path, agent_id, lead, title):
         tmux("select-pane", "-t", pane, "-T", title)  # -d and -T cannot share one call
         tmux("select-pane", "-t", pane, "-d")  # view only
         tmux("set-option", "-w", "-t", lead, "pane-border-status", "top")
+        tmux("set-option", "-t", lead, "mouse", "on")
         # Even out the agent column by height only; select-layout -E can also resize the lead.
         column = [row for row in panes("-t", lead) if row[1]]
         for row in column[:-1]:

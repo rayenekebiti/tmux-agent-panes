@@ -39,6 +39,8 @@ Add `--target claude` or `--target agy` to remove only one target.
   without transcript activity.
 - Pane titles need `pane-border-status`, which is turned on for the window and left on. Undo with
   `tmux set-option -w -u pane-border-status`.
+- Mouse scrolling (`mouse`) is turned on for the session and left on so you can scroll agent panes with
+  the mouse wheel. Undo with `tmux set-option -u mouse`.
 - `AGENT_PANES_DELAY` (default 10) and `AGENT_PANES_IDLE` (default 1800), in seconds, can be set in the
   environment `claude` or `agy` starts from.
 

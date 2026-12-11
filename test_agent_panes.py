@@ -102,6 +102,7 @@ class TmuxCase(unittest.TestCase):
         self.assertEqual(self.display(self.lead, "#{pane_active}"), "1")
         self.assertEqual(self.display(pane, "#{pane_title}"), "feature-builder")
         self.assertEqual(self.display(pane, "#{pane_input_off}"), "1")
+        self.assertEqual(self.tmux("show-options", "-v", "-t", self.lead, "mouse"), "on")
         self.assertGreaterEqual(int(self.display(self.lead, "#{pane_width}")), 110)
         # the transcript does not exist at SubagentStart and appears later
         self.append("a1", entry("assistant", [{"type": "text", "text": "hello from agent"},
@@ -526,6 +527,7 @@ class AgyTmuxCase(unittest.TestCase):
         self.assertEqual(self.display(self.lead, "#{pane_active}"), "1")
         self.assertEqual(self.display(pane, "#{pane_title}"), "feature-builder")
         self.assertEqual(self.display(pane, "#{pane_input_off}"), "1")
+        self.assertEqual(self.tmux("show-options", "-v", "-t", self.lead, "mouse"), "on")
         self.assertGreaterEqual(int(self.display(self.lead, "#{pane_width}")), 110)
         self.append(aid, {
             "type": "PLANNER_RESPONSE",
