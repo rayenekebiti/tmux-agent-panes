@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -323,6 +324,54 @@ class RenderCase(unittest.TestCase):
         self.assertEqual(extract_agy_target({"toolResult": "file:///etc/passwd"}), ("", ""))
         self.assertEqual(extract_agy_target({"toolResult": f"brain/{child_id}/transcript.jsonl"}), ("", ""))
 
+    def test_extract_agy_target_rejects_traversal_and_non_transcript_filenames(self):
+        from agent_panes import _valid_agy_transcript, extract_agy_target
+        child_id = "22222222-2222-2222-2222-222222222222"
+        base = f"/home/u/.gemini/antigravity-cli/brain/{child_id}"
+
+        for bad in (
+            f"{base}/%2E%2E/transcript.jsonl",
+            f"{base}/../transcript.jsonl",
+            f"{base}/other.jsonl",
+            f"{base}/my_transcript.jsonl",
+        ):
+            self.assertEqual(_valid_agy_transcript(bad), "", bad)
+            self.assertEqual(extract_agy_target({"toolResult": f"file://{bad}"}), ("", ""), bad)
+            self.assertEqual(extract_agy_target({"toolResult": {"transcriptPath": bad}}), ("", ""), bad)
+
+        for bad_structured in (
+            f"relative/{child_id}/transcript.jsonl",
+            f"{base}/transcript.jsonl.bak",
+            f"{base}/transcript.jsonl\x00",
+            f"{base}/transcript.jsonl\n",
+            f"{base}/transcript.jsonl\r",
+        ):
+            self.assertEqual(_valid_agy_transcript(bad_structured), "", bad_structured)
+            self.assertEqual(extract_agy_target({"toolResult": {"transcriptPath": bad_structured}}), ("", ""), bad_structured)
+        self.assertEqual(extract_agy_target({"toolResult": f"relative/{child_id}/transcript.jsonl"}), ("", ""))
+
+        self.assertEqual(extract_agy_target(None), ("", ""))
+        self.assertEqual(extract_agy_target(["not", "a", "dict"]), ("", ""))
+
+        # JSON-encoded string inside toolResult is parsed recursively
+        good_path = f"{base}/transcript.jsonl"
+        encoded = json.dumps({"transcriptPath": good_path})
+        self.assertEqual(extract_agy_target({"toolResult": encoded}), (good_path, child_id))
+
+    def test_format_tool_handles_json_string_args_and_fallback(self):
+        from agent_panes import render
+        line = json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {"name": "run_command", "args": json.dumps({"CommandLine": "echo hi"})},
+                {"name": "custom_tool", "args": {"alpha": 1}},
+            ],
+        })
+        self.assertEqual(render(line), [
+            "> run_command: echo hi",
+            '> custom_tool: {"alpha": 1}',
+        ])
+
     def test_agy_title_sanitizes_and_falls_back(self):
         from agent_panes import agy_title
         self.assertEqual(agy_title({"toolCall": {"args": {"Role": '"feature-builder"'}}}), "feature-builder")
@@ -483,6 +532,28 @@ class AgyTmuxCase(unittest.TestCase):
         time.sleep(DELAY + 0.5)
         self.assertIn(aid, self.panes())
 
+    def test_stop_with_malformed_transcript_path_leaves_pane_open(self):
+        aid = str(uuid.uuid4())
+        self.agy("start", self.start_payload(aid, role="builder"))
+        pane = self.panes()[aid]
+        bad_paths = (
+            "",
+            f"brain/{aid}/transcript.jsonl",
+            f"{self.brain}/{aid}/../{aid}/transcript.jsonl",
+            f"{self.brain}/{aid}/%2e%2e/transcript.jsonl",
+            f"{self.brain}/{aid}/other.jsonl",
+            f"{self.brain}/{aid}/transcript.jsonl\x00",
+        )
+        for bad in bad_paths:
+            payload = json.dumps({
+                "conversationId": aid,
+                "rootConversationId": self.root_id,
+                "transcriptPath": bad,
+            })
+            self.agy("stop", payload)
+        self.assertEqual(self.display(pane, "#{@agent_stop}"), "")
+        self.assertEqual(self.panes(), {aid: pane})
+
     def test_outside_tmux_and_bad_input_return_empty_json_exit_0(self):
         env_no_tmux = {k: v for k, v in self.env.items() if k not in ("TMUX", "TMUX_PANE")}
         self.agy("start", self.start_payload(str(uuid.uuid4())), env=env_no_tmux)
@@ -498,14 +569,17 @@ class InstallCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.settings = self.tmp / "settings.json"
         self.dest = self.tmp / "hooks dir"
+        self.plugin_dir = self.tmp / "tmux-subagent-panes"
         self.original = {"model": "x", "hooks": {
             "SubagentStop": [{"matcher": "^a$", "hooks": [{"type": "command", "command": "gate", "timeout": 60}]}],
             "Stop": [{"hooks": [{"type": "command", "command": "loop"}]}]}}
         self.settings.write_text(json.dumps(self.original))
 
+    def run_install(self, *args):
+        return subprocess.run([sys.executable, "-I", str(INSTALL), *args], capture_output=True, text=True)
+
     def install(self, *args):
-        return subprocess.run([sys.executable, "-I", str(INSTALL), "--settings", str(self.settings),
-                               "--dest", str(self.dest), *args], capture_output=True, text=True)
+        return self.run_install("--settings", str(self.settings), "--dest", str(self.dest), *args)
 
     def backups(self):
         return list(self.tmp.glob("settings.json.bak-*"))
@@ -537,6 +611,95 @@ class InstallCase(unittest.TestCase):
         self.assertNotEqual(self.install().returncode, 0)
         self.assertEqual(self.settings.read_text(), "{oops")
         self.assertFalse(self.dest.exists())
+
+    def test_agy_install_creates_plugin_hooks_and_executable_script(self):
+        res = self.run_install("--target", "agy", "--plugin-dir", str(self.plugin_dir))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        plugin = json.loads((self.plugin_dir / "plugin.json").read_text())
+        self.assertEqual(plugin["name"], "tmux-subagent-panes")
+        self.assertEqual(plugin["version"], "2.0.0")
+        hooks = json.loads((self.plugin_dir / "hooks.json").read_text())["tmux-subagent-panes"]
+        self.assertEqual(hooks["PostToolUse"], [{
+            "matcher": "invoke_subagent",
+            "hooks": [{
+                "type": "command",
+                "command": "python3 -I ./hooks/agent_panes.py agy-hook start",
+                "timeout": 10,
+            }],
+        }])
+        self.assertEqual(hooks["Stop"], [{
+            "hooks": [{
+                "type": "command",
+                "command": "python3 -I ./hooks/agent_panes.py agy-hook stop",
+                "timeout": 10,
+            }],
+        }])
+        script = self.plugin_dir / "hooks" / "agent_panes.py"
+        self.assertEqual(script.read_bytes(), SCRIPT.read_bytes())
+        self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o755)
+        self.assertEqual(self.backups(), [])
+
+    def test_agy_install_removes_legacy_script(self):
+        legacy = self.plugin_dir / "hooks" / "agy_tmux_pane.py"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("# legacy\n")
+        res = self.run_install("--target", "agy", "--plugin-dir", str(self.plugin_dir))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(legacy.exists())
+        self.assertTrue((self.plugin_dir / "hooks" / "agent_panes.py").exists())
+
+    def test_agy_install_is_idempotent(self):
+        first_res = self.run_install("--target", "agy", "--plugin-dir", str(self.plugin_dir))
+        self.assertEqual(first_res.returncode, 0, first_res.stderr)
+        plugin_first = (self.plugin_dir / "plugin.json").read_text()
+        hooks_first = (self.plugin_dir / "hooks.json").read_text()
+        script = self.plugin_dir / "hooks" / "agent_panes.py"
+        script_first = script.read_bytes()
+
+        second_res = self.run_install("--target", "agy", "--plugin-dir", str(self.plugin_dir))
+        self.assertEqual(second_res.returncode, 0, second_res.stderr)
+        self.assertEqual((self.plugin_dir / "plugin.json").read_text(), plugin_first)
+        self.assertEqual((self.plugin_dir / "hooks.json").read_text(), hooks_first)
+        self.assertEqual(script.read_bytes(), script_first)
+        self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o755)
+        self.assertEqual(json.loads(plugin_first)["version"], "2.0.0")
+        self.assertIn("tmux-subagent-panes", json.loads(hooks_first))
+
+    def test_agy_uninstall_removes_files_and_empty_dirs(self):
+        self.assertEqual(self.run_install("--target", "agy", "--plugin-dir", str(self.plugin_dir)).returncode, 0)
+        res = self.run_install("--uninstall", "--target", "agy", "--plugin-dir", str(self.plugin_dir))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((self.plugin_dir / "hooks" / "agent_panes.py").exists())
+        self.assertFalse((self.plugin_dir / "hooks.json").exists())
+        self.assertFalse((self.plugin_dir / "plugin.json").exists())
+        self.assertFalse((self.plugin_dir / "hooks").exists())
+        self.assertFalse(self.plugin_dir.exists())
+        # Second uninstall is a clean no-op
+        self.assertEqual(self.run_install("--uninstall", "--target", "agy", "--plugin-dir", str(self.plugin_dir)).returncode, 0)
+        # Non-empty plugin dir preserves unrelated files
+        self.assertEqual(self.run_install("--target", "agy", "--plugin-dir", str(self.plugin_dir)).returncode, 0)
+        extra = self.plugin_dir / "README.local"
+        extra.write_text("keep")
+        self.assertEqual(self.run_install("--uninstall", "--target", "agy", "--plugin-dir", str(self.plugin_dir)).returncode, 0)
+        self.assertTrue(extra.exists())
+        self.assertFalse((self.plugin_dir / "plugin.json").exists())
+
+    def test_all_target_installs_and_uninstalls_both_claude_and_agy(self):
+        res = self.run_install("--target", "all", "--settings", str(self.settings),
+                               "--dest", str(self.dest), "--plugin-dir", str(self.plugin_dir))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.dest / "agent_panes.py").exists())
+        self.assertIn("SubagentStart", json.loads(self.settings.read_text())["hooks"])
+        self.assertTrue((self.plugin_dir / "plugin.json").exists())
+        self.assertTrue((self.plugin_dir / "hooks.json").exists())
+        self.assertEqual(stat.S_IMODE((self.plugin_dir / "hooks" / "agent_panes.py").stat().st_mode), 0o755)
+
+        unres = self.run_install("--uninstall", "--target", "all", "--settings", str(self.settings),
+                                 "--dest", str(self.dest), "--plugin-dir", str(self.plugin_dir))
+        self.assertEqual(unres.returncode, 0, unres.stderr)
+        self.assertEqual(json.loads(self.settings.read_text()), self.original)
+        self.assertFalse((self.dest / "agent_panes.py").exists())
+        self.assertFalse(self.plugin_dir.exists())
 
 
 if __name__ == "__main__":
