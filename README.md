@@ -40,11 +40,10 @@ Add `--target claude` or `--target agy` to remove only one target.
 - Pane titles need `pane-border-status`, which is turned on for the window and left on. Undo with
   `tmux set-option -w -u pane-border-status`.
 - Mouse scrolling (`mouse`) is turned on for the session and left on so you can scroll agent panes with
-  the mouse wheel. `set-clipboard` is also enabled (`on`) and `copy-command` is auto-configured (when
-  unset and `wl-copy`, `xclip`, `xsel`, or `pbcopy` is available) so mouse-drag selections copy to the
-  system clipboard; hold `Shift` while dragging for native terminal selection. Undo with
-  `tmux set-option -u mouse`, `tmux set-option -s -u copy-command`, and
-  `tmux set-option -s -u set-clipboard`.
+  the mouse wheel. `copy-command` is auto-configured (when unset and `wl-copy`, `xclip`, `xsel`, or
+  `pbcopy` is available) so mouse-drag selections copy to the system clipboard; hold `Shift` while
+  dragging for native terminal selection. Undo with `tmux set-option -u mouse` and
+  `tmux set-option -s -u copy-command`.
 - `AGENT_PANES_DELAY` (default 10) and `AGENT_PANES_IDLE` (default 1800), in seconds, can be set in the
   environment `claude` or `agy` starts from.
 

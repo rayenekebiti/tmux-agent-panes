@@ -202,16 +202,19 @@ def detect_clipboard_command():
 
 
 def configure_clipboard():
-    """Enable tmux clipboard integration and auto-detect copy-command if unset."""
-    tmux("set-option", "-s", "set-clipboard", "on")
+    """Auto-detect and set tmux copy-command if unset; best-effort."""
     try:
         current = tmux("show-options", "-s", "-v", "copy-command")
     except subprocess.CalledProcessError:
-        current = ""
-    if not current:
-        cmd = detect_clipboard_command()
-        if cmd:
+        return
+    if current.strip():
+        return
+    cmd = detect_clipboard_command()
+    if cmd:
+        try:
             tmux("set-option", "-s", "copy-command", cmd)
+        except subprocess.CalledProcessError:
+            pass
 
 
 def open_pane(path, agent_id, lead, title):
@@ -243,11 +246,11 @@ def open_pane(path, agent_id, lead, title):
         tmux("select-pane", "-t", pane, "-d")  # view only
         tmux("set-option", "-w", "-t", lead, "pane-border-status", "top")
         tmux("set-option", "-t", lead, "mouse", "on")
-        configure_clipboard()
         # Even out the agent column by height only; select-layout -E can also resize the lead.
         column = [row for row in panes("-t", lead) if row[1]]
         for row in column[:-1]:
             tmux("resize-pane", "-t", row[0], "-y", str(sum(int(r[2]) for r in column) // len(column)))
+        configure_clipboard()
 
 
 def safe_title(raw):

@@ -9,6 +9,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -198,23 +199,22 @@ class TmuxCase(unittest.TestCase):
 
     def test_open_pane_configures_clipboard_when_unset(self):
         self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "")
+        self.tmux("set-option", "-s", "set-clipboard", "off")
         env = self._isolated_env(tools=("wl-copy",), WAYLAND_DISPLAY="wayland-0")
         self.finish(self.popen(self.payload("SubagentStart", "a1"), env=env))
-        self.assertEqual(self.tmux("show-options", "-s", "-v", "set-clipboard"), "on")
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "set-clipboard"), "off")
         self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "wl-copy")
 
     def test_open_pane_preserves_existing_copy_command(self):
         self.tmux("set-option", "-s", "copy-command", "custom-copy --flag")
         env = self._isolated_env(tools=("wl-copy",), WAYLAND_DISPLAY="wayland-0")
         self.finish(self.popen(self.payload("SubagentStart", "a1"), env=env))
-        self.assertEqual(self.tmux("show-options", "-s", "-v", "set-clipboard"), "on")
         self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "custom-copy --flag")
 
     def test_open_pane_handles_missing_clipboard_tool(self):
         env = self._isolated_env()
         self.finish(self.popen(self.payload("SubagentStart", "a1"), env=env))
         self.assertIn("a1", self.panes())
-        self.assertEqual(self.tmux("show-options", "-s", "-v", "set-clipboard"), "on")
         self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "")
 
 
@@ -477,7 +477,6 @@ class RenderCase(unittest.TestCase):
 
 class ClipboardCase(unittest.TestCase):
     def _detect(self, platform, env, available):
-        from unittest import mock
         from agent_panes import detect_clipboard_command
 
         with mock.patch("agent_panes.sys.platform", platform), \
@@ -522,6 +521,26 @@ class ClipboardCase(unittest.TestCase):
     def test_detect_clipboard_command_no_display_or_tool(self):
         self.assertIsNone(self._detect("linux", {}, {"wl-copy", "xclip", "xsel", "pbcopy"}))
         self.assertIsNone(self._detect("linux", {"WAYLAND_DISPLAY": "", "DISPLAY": ""}, {"wl-copy", "xclip"}))
+
+    def test_configure_clipboard_returns_early_when_show_options_fails(self):
+        from agent_panes import configure_clipboard
+        err = subprocess.CalledProcessError(1, "tmux")
+        with mock.patch("agent_panes.tmux", side_effect=err) as tmux_mock, \
+             mock.patch("agent_panes.detect_clipboard_command", return_value="wl-copy") as detect_mock:
+            configure_clipboard()
+        tmux_mock.assert_called_once_with("show-options", "-s", "-v", "copy-command")
+        detect_mock.assert_not_called()
+
+    def test_configure_clipboard_handles_set_option_failure(self):
+        from agent_panes import configure_clipboard
+        err = subprocess.CalledProcessError(1, "tmux")
+        with mock.patch("agent_panes.tmux", side_effect=["", err]) as tmux_mock, \
+             mock.patch("agent_panes.detect_clipboard_command", return_value="wl-copy"):
+            configure_clipboard()
+        self.assertEqual(tmux_mock.call_args_list, [
+            mock.call("show-options", "-s", "-v", "copy-command"),
+            mock.call("set-option", "-s", "copy-command", "wl-copy"),
+        ])
 
 
 class AgyTmuxCase(unittest.TestCase):
