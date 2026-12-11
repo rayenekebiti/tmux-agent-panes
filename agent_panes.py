@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""A view-only tmux pane per active Claude Code subagent.
+"""A view-only tmux pane per active Claude Code or Antigravity subagent.
 
-hook  - SubagentStart / SubagentStop hook, JSON on stdin
-view  - runs inside the pane and follows the agent's transcript
-watch - detached after a stop; brings the pane back if another hook blocked that stop
+hook     - Claude Code SubagentStart / SubagentStop hook, JSON on stdin
+agy-hook - Antigravity PostToolUse / Stop hook, JSON on stdin
+view     - runs inside the pane and follows the agent's transcript
+watch    - detached after a stop; brings the pane back if another hook blocked that stop
 """
 import fcntl
 import json
@@ -14,8 +15,17 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.parse
 
 AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+FILE_TRANSCRIPT_RE = re.compile(r"file://([^\s\"'<>|]+/transcript\.jsonl)")
+BRAIN_TRANSCRIPT_RE = re.compile(
+    r"(?<![^\s\"'<>|=:(,])(/[^\s\"'<>|]*/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"(?:/[^\s\"'<>|]*)?/transcript\.jsonl)")
+ABS_TRANSCRIPT_RE = re.compile(r"(?<![^\s\"'<>|=:(,])(/(?:[^\s\"'<>|]+/)?transcript\.jsonl)")
+BRAIN_UUID_RE = re.compile(
+    r"/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:/|$)")
 ESCAPES = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"  # OSC
                      r"|(?:\x1b[P_^X]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|\Z)"  # DCS, APC, PM, SOS
                      r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
@@ -53,8 +63,54 @@ def parse(line):
 
 def is_block(entry):
     content = (entry.get("message") or {}).get("content")
-    return bool(entry.get("type") == "user" and entry.get("isMeta")
-                and isinstance(content, str) and content.startswith("Stop hook feedback:"))
+    if (entry.get("type") == "user" and entry.get("isMeta")
+            and isinstance(content, str) and content.startswith("Stop hook feedback:")):
+        return True
+    if entry.get("type") == "SYSTEM_MESSAGE":
+        sys_content = str(entry.get("content") or "")
+        return ("\nStop hook blocked termination:" in sys_content
+                or sys_content.startswith("Stop hook blocked termination:"))
+    return False
+
+
+def _unwrap_arg(val):
+    if isinstance(val, str):
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+        return val
+    return str(val)
+
+
+TOOL_ARG_KEYS = (
+    "CommandLine", "Path", "Prompt", "Message", "toolSummary", "Query", "Url", "Action",
+    "command", "file_path", "path", "pattern", "url", "query", "description", "prompt",
+)
+
+
+def _format_tool(name, args):
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except ValueError:
+            pass
+    short = None
+    if isinstance(args, dict):
+        for k in TOOL_ARG_KEYS:
+            if k in args and args[k] not in (None, ""):
+                val = _unwrap_arg(args[k])
+                if val:
+                    short = val
+                    break
+    if short is None:
+        short = json.dumps(args) if isinstance(args, dict) else _unwrap_arg(args)
+    short = " ".join(clean(short).split())
+    return f"> {clean(name)}: {short[:150]}"
 
 
 def is_end(entry):
@@ -74,18 +130,24 @@ def render(line):
     try:
         if is_block(entry):
             return ["! stop blocked, still working"]
-        if entry.get("type") != "assistant":
-            return []
+        kind = entry.get("type")
         out = []
-        for block in entry["message"]["content"]:
-            if block.get("type") == "text":
-                out.append(clean(block["text"]).strip())
-            elif block.get("type") == "tool_use":
-                args = block.get("input") or {}
-                keys = ("command", "file_path", "path", "pattern", "url", "query", "description", "prompt")
-                short = next((args[k] for k in keys if args.get(k)), None) or json.dumps(args)
-                short = " ".join(clean(short).split())
-                out.append(f"> {clean(block.get('name'))}: {short[:150]}")
+        if kind == "assistant":
+            for block in entry["message"]["content"]:
+                if block.get("type") == "text":
+                    out.append(clean(block["text"]).strip())
+                elif block.get("type") == "tool_use":
+                    out.append(_format_tool(block.get("name"), block.get("input") or {}))
+        elif kind == "PLANNER_RESPONSE":
+            if entry.get("content"):
+                out.append(clean(entry["content"]).strip())
+            for tc in (entry.get("tool_calls") or entry.get("toolCalls") or []):
+                if isinstance(tc, dict):
+                    name = tc.get("name") or tc.get("tool_name") or tc.get("toolName") or ""
+                    args = tc.get("args") or tc.get("arguments") or tc.get("input") or {}
+                    out.append(_format_tool(name, args))
+        else:
+            return []
         return [s for s in out if s]
     except (AttributeError, KeyError, TypeError):
         return []
@@ -117,7 +179,7 @@ def seconds(name, default):
 def lock_path():
     folder = os.environ.get("XDG_RUNTIME_DIR", "")
     if not os.path.isabs(folder) or not os.path.isdir(folder):
-        folder = os.path.expanduser("~/.claude")
+        folder = os.path.expanduser("~/.cache/tmux-agent-panes")
         os.makedirs(folder, mode=0o700, exist_ok=True)
     return os.path.join(folder, "agent-panes.lock")
 
@@ -156,6 +218,128 @@ def open_pane(path, agent_id, lead, title):
             tmux("resize-pane", "-t", row[0], "-y", str(sum(int(r[2]) for r in column) // len(column)))
 
 
+def safe_title(raw):
+    # tmux expands #(command) in titles, so keep to a safe alphabet.
+    return re.sub(r"[^A-Za-z0-9_.: -]", "", str(raw or ""))[:40] or "agent"
+
+
+def _valid_agy_transcript(path):
+    if not isinstance(path, str) or not path or any(c in path for c in ("\x00", "\n", "\r")):
+        return ""
+    if not os.path.isabs(path) or ".." in path.split("/") or ".." in urllib.parse.unquote(path).split("/"):
+        return ""
+    norm = os.path.normpath(path)
+    if not os.path.isabs(norm) or os.path.basename(norm) != "transcript.jsonl":
+        return ""
+    return norm
+
+
+def extract_agy_target(event):
+    if not isinstance(event, dict):
+        return "", ""
+    parent_id = str(event.get("conversationId") or event.get("conversation_id") or "")
+    parent_path = _valid_agy_transcript(event.get("transcriptPath") or event.get("transcript_path") or "")
+    skip_top = {"transcriptPath", "transcript_path", "conversationId", "conversation_id",
+                "rootConversationId", "root_conversation_id"}
+    found_path = ""
+    found_id = ""
+
+    def consider_path(raw):
+        nonlocal found_path, found_id
+        cand = _valid_agy_transcript(raw)
+        if not cand or cand == parent_path:
+            return
+        if not found_path:
+            found_path = cand
+        if not found_id:
+            m = BRAIN_UUID_RE.search(cand)
+            if m and m.group(1) != parent_id:
+                found_id = m.group(1)
+            else:
+                parent_dir = os.path.basename(os.path.dirname(cand))
+                if UUID_RE.fullmatch(parent_dir) and parent_dir != parent_id:
+                    found_id = parent_dir
+
+    def walk(obj, depth=0):
+        nonlocal found_id
+        if depth > 16 or (found_path and found_id):
+            return
+        if isinstance(obj, str):
+            for m in FILE_TRANSCRIPT_RE.finditer(obj):
+                consider_path(urllib.parse.unquote(m.group(1)))
+            for m in BRAIN_TRANSCRIPT_RE.finditer(obj):
+                consider_path(m.group(1))
+            for m in ABS_TRANSCRIPT_RE.finditer(obj):
+                consider_path(m.group(1))
+            if not (found_path and found_id) and obj.startswith("{") and obj.endswith("}"):
+                try:
+                    parsed = json.loads(obj)
+                    if isinstance(parsed, dict):
+                        walk(parsed, depth + 1)
+                except ValueError:
+                    pass
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if depth == 0 and k in skip_top:
+                    continue
+                if k in ("transcriptPath", "transcript_path") and isinstance(v, str):
+                    consider_path(v)
+                elif k in ("conversationId", "conversation_id", "agentId", "agent_id") and isinstance(v, str):
+                    if UUID_RE.fullmatch(v) and v != parent_id and not found_id:
+                        found_id = v
+                else:
+                    walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item, depth + 1)
+
+    walk(event, 0)
+    if not found_path and found_id and parent_path:
+        m = BRAIN_UUID_RE.search(parent_path)
+        if m:
+            brain_root = parent_path[:m.start()] + "/brain"
+            consider_path(os.path.join(brain_root, found_id, "transcript.jsonl"))
+    if not found_path or not found_id:
+        return "", ""
+    if not (UUID_RE.fullmatch(found_id) and AGENT_ID.fullmatch(found_id)):
+        return "", ""
+    return found_path, found_id
+
+
+def agy_title(event):
+    if not isinstance(event, dict):
+        return "agent"
+    tool_call = event.get("toolCall") or event.get("tool_call") or {}
+    args = tool_call.get("args") or tool_call.get("arguments") or {} if isinstance(tool_call, dict) else {}
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+            args = parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            args = {}
+    if not isinstance(args, dict):
+        return "agent"
+    role = _unwrap_arg(args.get("Role") or args.get("role") or "").strip()
+    kind = _unwrap_arg(args.get("TypeName") or args.get("typeName") or args.get("type_name") or "").strip()
+    return safe_title(role or kind)
+
+
+def stop_pane(path, agent_id, lead, title="agent"):
+    offset = os.path.getsize(path) if os.path.exists(path) else 0
+    pane = find_pane(agent_id)
+    if pane:
+        try:
+            current = tmux("display", "-p", "-t", pane, "#{pane_title}")
+        except subprocess.CalledProcessError:
+            current = ""
+        preserved = re.sub(r"[^A-Za-z0-9_.: -]", "", current)[:40]
+        watch_title = preserved or safe_title(title)
+        tmux("set-option", "-p", "-t", pane, "@agent_stop", str(time.time_ns()))
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "watch", path, str(offset),
+                          agent_id, lead, watch_title], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def hook():
     lead = os.environ.get("TMUX_PANE", "")
     if not os.environ.get("TMUX") or not re.fullmatch(r"%\d+", lead):
@@ -165,8 +349,7 @@ def hook():
     if not AGENT_ID.fullmatch(agent_id):
         return
     name = f"agent-{agent_id}.jsonl"
-    # tmux expands #(command) in titles, so keep to a safe alphabet.
-    title = re.sub(r"[^A-Za-z0-9_.: -]", "", str(event.get("agent_type") or ""))[:40] or "agent"
+    title = safe_title(event.get("agent_type"))
     # SubagentStart has no agent_transcript_path: <project>/<session>.jsonl -> <project>/<session>/subagents/
     path = event.get("agent_transcript_path") or os.path.join(
         event["transcript_path"].removesuffix(".jsonl"), "subagents", name)
@@ -175,13 +358,38 @@ def hook():
     if event["hook_event_name"] == "SubagentStart":
         open_pane(path, agent_id, lead, title)
     elif event["hook_event_name"] == "SubagentStop":
-        offset = os.path.getsize(path) if os.path.exists(path) else 0
-        pane = find_pane(agent_id)
-        if pane:
-            tmux("set-option", "-p", "-t", pane, "@agent_stop", str(time.time_ns()))
-            subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "watch", path, str(offset),
-                              agent_id, lead, title], start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stop_pane(path, agent_id, lead, title)
+
+
+def agy_hook(action="", *_):
+    try:
+        lead = os.environ.get("TMUX_PANE", "")
+        if not os.environ.get("TMUX") or not re.fullmatch(r"%\d+", lead):
+            return
+        event = json.load(sys.stdin)
+        if not isinstance(event, dict):
+            return
+        kind = action or ("start" if ("toolCall" in event or "tool_call" in event)
+                          else "stop" if ("conversationId" in event or "conversation_id" in event)
+                          else "")
+        if kind == "start":
+            path, agent_id = extract_agy_target(event)
+            if not path or not agent_id:
+                return
+            open_pane(path, agent_id, lead, agy_title(event))
+        elif kind == "stop":
+            agent_id = str(event.get("conversationId") or event.get("conversation_id") or "")
+            root_id = str(event.get("rootConversationId") or event.get("root_conversation_id") or "")
+            if not agent_id or (root_id and agent_id == root_id) or not AGENT_ID.fullmatch(agent_id):
+                return
+            path = _valid_agy_transcript(event.get("transcriptPath") or event.get("transcript_path") or "")
+            if not path:
+                return
+            stop_pane(path, agent_id, lead, "agent")
+    except Exception:
+        pass
+    finally:
+        print("{}", flush=True)
 
 
 def new_lines(path, offset):
@@ -226,7 +434,7 @@ def view(path, lead, title, delay, idle):
             entry = parse(line)
             if is_end(entry):
                 ended = time.time() + float(delay)
-            elif entry.get("type") in ("user", "assistant"):
+            elif entry.get("type") in ("user", "assistant", "PLANNER_RESPONSE"):
                 ended = None
         if ended and not was_ended:
             revived = tmux("display", "-p", "-t", me, "#{@agent_revived}")
@@ -253,7 +461,7 @@ def view(path, lead, title, delay, idle):
 
 if __name__ == "__main__":
     try:
-        {"hook": hook, "view": view, "watch": watch}[sys.argv[1]](*sys.argv[2:])
+        {"hook": hook, "agy-hook": agy_hook, "view": view, "watch": watch}[sys.argv[1]](*sys.argv[2:])
     except Exception:
         pass  # a viewer problem must never block or fail Claude
     sys.exit(0)
