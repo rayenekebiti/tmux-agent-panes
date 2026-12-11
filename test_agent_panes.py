@@ -182,6 +182,41 @@ class TmuxCase(unittest.TestCase):
         time.sleep(0.5)
         self.assertFalse(marker.exists())
 
+    def _isolated_env(self, tools=(), **extra):
+        fake_bin = self.tmp / f"bin-{uuid.uuid4().hex[:6]}"
+        fake_bin.mkdir()
+        tmux_path = shutil.which("tmux")
+        os.symlink(tmux_path, fake_bin / "tmux")
+        for tool in tools:
+            script = fake_bin / tool
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+        env = {k: v for k, v in self.env.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        env["PATH"] = str(fake_bin)
+        env.update(extra)
+        return env
+
+    def test_open_pane_configures_clipboard_when_unset(self):
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "")
+        env = self._isolated_env(tools=("wl-copy",), WAYLAND_DISPLAY="wayland-0")
+        self.finish(self.popen(self.payload("SubagentStart", "a1"), env=env))
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "set-clipboard"), "on")
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "wl-copy")
+
+    def test_open_pane_preserves_existing_copy_command(self):
+        self.tmux("set-option", "-s", "copy-command", "custom-copy --flag")
+        env = self._isolated_env(tools=("wl-copy",), WAYLAND_DISPLAY="wayland-0")
+        self.finish(self.popen(self.payload("SubagentStart", "a1"), env=env))
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "set-clipboard"), "on")
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "custom-copy --flag")
+
+    def test_open_pane_handles_missing_clipboard_tool(self):
+        env = self._isolated_env()
+        self.finish(self.popen(self.payload("SubagentStart", "a1"), env=env))
+        self.assertIn("a1", self.panes())
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "set-clipboard"), "on")
+        self.assertEqual(self.tmux("show-options", "-s", "-v", "copy-command"), "")
+
 
 class RenderCase(unittest.TestCase):
     def test_strips_escape_sequences_and_control_characters(self):
@@ -438,6 +473,55 @@ class RenderCase(unittest.TestCase):
         self.assertEqual(agy_title({"toolCall": {"args": {"Role": "a" * 60}}}), "a" * 40)
         self.assertEqual(agy_title({"toolCall": {"args": {}}}), "agent")
         self.assertEqual(agy_title({}), "agent")
+
+
+class ClipboardCase(unittest.TestCase):
+    def _detect(self, platform, env, available):
+        from unittest import mock
+        from agent_panes import detect_clipboard_command
+
+        with mock.patch("agent_panes.sys.platform", platform), \
+             mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch("agent_panes.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in available else None):
+            return detect_clipboard_command()
+
+    def test_detect_clipboard_command_macos(self):
+        self.assertEqual(self._detect("darwin", {}, {"pbcopy"}), "pbcopy")
+        self.assertIsNone(self._detect("darwin", {}, set()))
+
+    def test_detect_clipboard_command_wayland(self):
+        self.assertEqual(
+            self._detect("linux", {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"}, {"wl-copy", "xclip", "xsel"}),
+            "wl-copy",
+        )
+
+    def test_detect_clipboard_command_wayland_xwayland_fallback(self):
+        self.assertEqual(
+            self._detect("linux", {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"}, {"xclip", "xsel"}),
+            "xclip -in -selection clipboard",
+        )
+        self.assertEqual(
+            self._detect("linux", {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"}, {"xsel"}),
+            "xsel --clipboard --input",
+        )
+        self.assertIsNone(
+            self._detect("linux", {"WAYLAND_DISPLAY": "wayland-0"}, {"xclip", "xsel"}),
+        )
+
+    def test_detect_clipboard_command_x11(self):
+        self.assertEqual(
+            self._detect("linux", {"DISPLAY": ":0"}, {"xclip", "xsel"}),
+            "xclip -in -selection clipboard",
+        )
+        self.assertEqual(
+            self._detect("linux", {"DISPLAY": ":0"}, {"xsel"}),
+            "xsel --clipboard --input",
+        )
+        self.assertIsNone(self._detect("linux", {"DISPLAY": ":0"}, set()))
+
+    def test_detect_clipboard_command_no_display_or_tool(self):
+        self.assertIsNone(self._detect("linux", {}, {"wl-copy", "xclip", "xsel", "pbcopy"}))
+        self.assertIsNone(self._detect("linux", {"WAYLAND_DISPLAY": "", "DISPLAY": ""}, {"wl-copy", "xclip"}))
 
 
 class AgyTmuxCase(unittest.TestCase):
