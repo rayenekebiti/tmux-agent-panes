@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -50,9 +51,37 @@ AGY_HOOKS = {
 
 
 def _write_json_atomic(path: Path, data: dict):
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    os.replace(temp, path)
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as tmp:
+            temp = Path(tmp.name)
+            tmp.write(payload)
+        os.replace(temp, path)
+    except Exception:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+        raise
+
+
+def _copy_file_atomic(src: Path, dst: Path, mode=None):
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=dst.parent, prefix=f".{dst.name}.", delete=False
+        ) as tmp:
+            temp = Path(tmp.name)
+            with open(src, "rb") as src_f:
+                shutil.copyfileobj(src_f, tmp)
+        if mode is not None:
+            os.chmod(temp, mode)
+        os.replace(temp, dst)
+    except Exception:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+        raise
 
 
 def install_claude(settings_path: Path, dest: Path, uninstall: bool = False):
@@ -87,21 +116,27 @@ def install_claude(settings_path: Path, dest: Path, uninstall: bool = False):
 
     if not uninstall:  # the script goes in before the settings that point at it
         script.parent.mkdir(parents=True, exist_ok=True)
-        temp = script.with_suffix(".tmp")
-        shutil.copyfile(Path(__file__).with_name("agent_panes.py"), temp)
-        os.replace(temp, script)
+        _copy_file_atomic(Path(__file__).with_name("agent_panes.py"), script)
 
     if json.dumps(settings) != before:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_name(path.name + ".tmp")
-        temp.touch(mode=0o600)
-        temp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
-        if old is not None:
-            backup = path.with_name(f"{path.name}.bak-{datetime.now():%Y%m%d-%H%M%S-%f}")
-            shutil.copy2(path, backup)
-            shutil.copymode(path, temp)
-            print(f"backup: {backup}")
-        os.replace(temp, path)
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+            ) as tmp:
+                temp = Path(tmp.name)
+                tmp.write(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+            if old is not None:
+                backup = path.with_name(f"{path.name}.bak-{datetime.now():%Y%m%d-%H%M%S-%f}")
+                shutil.copy2(path, backup)
+                shutil.copymode(path, temp)
+                print(f"backup: {backup}")
+            os.replace(temp, path)
+        except Exception:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+            raise
 
     if uninstall:
         script.unlink(missing_ok=True)
@@ -128,10 +163,7 @@ def install_agy(plugin_dir: Path, uninstall: bool = False):
         return
 
     hooks_dir.mkdir(parents=True, exist_ok=True)
-    temp = script.with_suffix(".tmp")
-    shutil.copyfile(Path(__file__).with_name("agent_panes.py"), temp)
-    os.chmod(temp, 0o755)
-    os.replace(temp, script)
+    _copy_file_atomic(Path(__file__).with_name("agent_panes.py"), script, mode=0o755)
     legacy.unlink(missing_ok=True)
     _write_json_atomic(plugin_json, AGY_PLUGIN)
     _write_json_atomic(hooks_json, AGY_HOOKS)

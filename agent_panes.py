@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -19,11 +20,11 @@ import urllib.parse
 
 AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-FILE_TRANSCRIPT_RE = re.compile(r"file://([^\s\"'<>|]+/transcript\.jsonl)")
+FILE_TRANSCRIPT_RE = re.compile(r"file://([^\s\"'<>|]+/transcript\.jsonl)(?=$|[\s\"'<>|,;)\]])")
 BRAIN_TRANSCRIPT_RE = re.compile(
-    r"(?<![^\s\"'<>|=:(,])(/[^\s\"'<>|]*/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
-    r"(?:/[^\s\"'<>|]*)?/transcript\.jsonl)")
-ABS_TRANSCRIPT_RE = re.compile(r"(?<![^\s\"'<>|=:(,])(/(?:[^\s\"'<>|]+/)?transcript\.jsonl)")
+    r"(?<![^\s\"'<>|=:(,])(/(?!/)[^\s\"'<>|]*/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"(?:/[^\s\"'<>|]*)?/transcript\.jsonl)(?=$|[\s\"'<>|,;)\]])")
+ABS_TRANSCRIPT_RE = re.compile(r"(?<![^\s\"'<>|=:(,])(/(?!/)(?:[^\s\"'<>|]+/)?transcript\.jsonl)(?=$|[\s\"'<>|,;)\]])")
 BRAIN_UUID_RE = re.compile(
     r"/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:/|$)")
 ESCAPES = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"  # OSC
@@ -62,7 +63,8 @@ def parse(line):
 
 
 def is_block(entry):
-    content = (entry.get("message") or {}).get("content")
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     if (entry.get("type") == "user" and entry.get("isMeta")
             and isinstance(content, str) and content.startswith("Stop hook feedback:")):
         return True
@@ -224,7 +226,7 @@ def safe_title(raw):
 
 
 def _valid_agy_transcript(path):
-    if not isinstance(path, str) or not path or any(c in path for c in ("\x00", "\n", "\r")):
+    if not isinstance(path, str) or not path or path.startswith("//") or any(c in path for c in ("\x00", "\n", "\r")):
         return ""
     if not os.path.isabs(path) or ".." in path.split("/") or ".." in urllib.parse.unquote(path).split("/"):
         return ""
@@ -239,8 +241,9 @@ def extract_agy_target(event):
         return "", ""
     parent_id = str(event.get("conversationId") or event.get("conversation_id") or "")
     parent_path = _valid_agy_transcript(event.get("transcriptPath") or event.get("transcript_path") or "")
+    result_keys = ("toolResult", "tool_result", "toolResponse", "tool_response", "result", "response")
     skip_top = {"transcriptPath", "transcript_path", "conversationId", "conversation_id",
-                "rootConversationId", "root_conversation_id"}
+                "rootConversationId", "root_conversation_id", "toolCall", "tool_call", *result_keys}
     found_path = ""
     found_id = ""
 
@@ -293,6 +296,9 @@ def extract_agy_target(event):
             for item in obj:
                 walk(item, depth + 1)
 
+    for rk in result_keys:
+        if rk in event:
+            walk(event[rk], 1)
     walk(event, 0)
     if not found_path and found_id and parent_path:
         m = BRAIN_UUID_RE.search(parent_path)
@@ -392,12 +398,25 @@ def agy_hook(action="", *_):
         print("{}", flush=True)
 
 
-def new_lines(path, offset):
+def new_lines(path, offset, max_bytes=1024 * 1024):
     """Complete lines appended since offset, and the new offset."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with open(path, "rb") as f:
+        fd = os.open(path, flags)
+    except OSError:
+        return [], offset
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return [], offset
+        f = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return [], offset
+    try:
+        with f:
             f.seek(offset)
-            data = f.read()
+            data = f.read(max_bytes)
     except OSError:
         return [], offset
     data = data[:data.rfind(b"\n") + 1]
@@ -421,7 +440,9 @@ def watch(path, offset, agent_id, lead, title):
 
 
 def view(path, lead, title, delay, idle):
-    me = os.environ["TMUX_PANE"]
+    me = os.environ.get("TMUX_PANE", "")
+    if not re.fullmatch(r"%\d+", me):
+        return
     sys.stdout.reconfigure(errors="replace", line_buffering=True)
     print(f"[{clean(title)}] watching")
     offset, started, stop, deadline, ended = 0, time.time(), "", None, None

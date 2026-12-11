@@ -286,6 +286,7 @@ class RenderCase(unittest.TestCase):
         self.assertFalse(is_block(normal))
         self.assertEqual(render(json.dumps(msg1)), ["! stop blocked, still working"])
         self.assertEqual(render(json.dumps(msg2)), ["! stop blocked, still working"])
+        self.assertFalse(is_block({"type": "error", "message": "rate limited"}))
 
     def test_extract_agy_target_variants_and_security(self):
         from agent_panes import extract_agy_target
@@ -357,6 +358,62 @@ class RenderCase(unittest.TestCase):
         good_path = f"{base}/transcript.jsonl"
         encoded = json.dumps({"transcriptPath": good_path})
         self.assertEqual(extract_agy_target({"toolResult": encoded}), (good_path, child_id))
+
+        # Free-text .bak suffix and malformed file://relative/... are rejected
+        self.assertEqual(extract_agy_target({"toolResult": f"file://{base}/transcript.jsonl.bak"}), ("", ""))
+        self.assertEqual(extract_agy_target({"toolResult": f"see {base}/transcript.jsonl.bak"}), ("", ""))
+        self.assertEqual(extract_agy_target({"toolResult": f"file://relative/{child_id}/transcript.jsonl"}), ("", ""))
+
+    def test_extract_agy_target_ignores_tool_call_and_prioritizes_tool_result(self):
+        from agent_panes import extract_agy_target
+        parent_id = "11111111-1111-1111-1111-111111111111"
+        decoy_id = "33333333-3333-3333-3333-333333333333"
+        real_id = "22222222-2222-2222-2222-222222222222"
+        parent_path = f"/home/u/.gemini/antigravity-cli/brain/{parent_id}/transcript.jsonl"
+        decoy_path = f"/home/u/.gemini/antigravity-cli/brain/{decoy_id}/transcript.jsonl"
+        real_path = f"/home/u/.gemini/antigravity-cli/brain/{real_id}/transcript.jsonl"
+
+        # toolCall.args.Prompt decoy must be ignored; toolResult must win
+        ev = {
+            "conversationId": parent_id,
+            "transcriptPath": parent_path,
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "Prompt": f"Inspect file://{decoy_path} and {decoy_id}",
+                    "conversationId": decoy_id,
+                },
+            },
+            "toolResult": f"Started: file://{real_path}",
+        }
+        self.assertEqual(extract_agy_target(ev), (real_path, real_id))
+
+        # Only decoy in toolCall with no real target in toolResult -> empty
+        ev_only_decoy = {
+            "conversationId": parent_id,
+            "transcriptPath": parent_path,
+            "toolCall": {"args": {"Prompt": f"file://{decoy_path}", "conversationId": decoy_id}},
+            "toolResult": "ok",
+        }
+        self.assertEqual(extract_agy_target(ev_only_decoy), ("", ""))
+
+        # toolResult is prioritized over other top-level fields even when listed later
+        ev_order = {
+            "conversationId": parent_id,
+            "transcriptPath": parent_path,
+            "metadata": f"reference file://{decoy_path}",
+            "toolResult": f"Started: file://{real_path}",
+        }
+        self.assertEqual(extract_agy_target(ev_order), (real_path, real_id))
+
+    def test_new_lines_refuses_symlink(self):
+        from agent_panes import new_lines
+        with tempfile.TemporaryDirectory() as td:
+            real = Path(td) / "real.jsonl"
+            real.write_text('{"type": "PLANNER_RESPONSE", "content": "hi"}\n')
+            link = Path(td) / "transcript.jsonl"
+            link.symlink_to(real)
+            self.assertEqual(new_lines(str(link), 0), ([], 0))
 
     def test_format_tool_handles_json_string_args_and_fallback(self):
         from agent_panes import render
@@ -575,8 +632,8 @@ class InstallCase(unittest.TestCase):
             "Stop": [{"hooks": [{"type": "command", "command": "loop"}]}]}}
         self.settings.write_text(json.dumps(self.original))
 
-    def run_install(self, *args):
-        return subprocess.run([sys.executable, "-I", str(INSTALL), *args], capture_output=True, text=True)
+    def run_install(self, *args, env=None):
+        return subprocess.run([sys.executable, "-I", str(INSTALL), *args], env=env, capture_output=True, text=True)
 
     def install(self, *args):
         return self.run_install("--settings", str(self.settings), "--dest", str(self.dest), *args)
@@ -700,6 +757,35 @@ class InstallCase(unittest.TestCase):
         self.assertEqual(json.loads(self.settings.read_text()), self.original)
         self.assertFalse((self.dest / "agent_panes.py").exists())
         self.assertFalse(self.plugin_dir.exists())
+
+    def test_default_install_without_flags_installs_both_and_plugin_dir_alone_scopes_to_agy(self):
+        fake_home = self.tmp / "fake_home"
+        fake_home.mkdir()
+        env = {**os.environ, "HOME": str(fake_home)}
+
+        # Default with no --target and no path flags installs both Claude and Antigravity
+        res = self.run_install(env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        claude_settings = fake_home / ".claude" / "settings.json"
+        claude_script = fake_home / ".claude" / "hooks" / "team" / "agent_panes.py"
+        agy_plugin = fake_home / ".gemini" / "config" / "plugins" / "tmux-subagent-panes"
+        self.assertTrue(claude_settings.exists())
+        self.assertIn("SubagentStart", json.loads(claude_settings.read_text())["hooks"])
+        self.assertTrue(claude_script.exists())
+        self.assertTrue((agy_plugin / "plugin.json").exists())
+        self.assertTrue((agy_plugin / "hooks.json").exists())
+        self.assertTrue((agy_plugin / "hooks" / "agent_panes.py").exists())
+
+        # --plugin-dir alone without --target scopes to Antigravity only
+        fake_home2 = self.tmp / "fake_home2"
+        fake_home2.mkdir()
+        env2 = {**os.environ, "HOME": str(fake_home2)}
+        custom_plugin = self.tmp / "custom-plugin"
+        res2 = self.run_install("--plugin-dir", str(custom_plugin), env=env2)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertTrue((custom_plugin / "plugin.json").exists())
+        self.assertTrue((custom_plugin / "hooks.json").exists())
+        self.assertFalse((fake_home2 / ".claude").exists())
 
 
 if __name__ == "__main__":
